@@ -1,0 +1,121 @@
+name: Build Windows x64
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: Version label for output filenames (vX.Y.Z or vX.Y.Z-canary.YYYYMMDD.N)
+        type: string
+        required: false
+        default: v1.0.0-canary.20261218.42
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Package win-x64
+    runs-on: windows-latest
+    env:
+      RELEASE_TAG: ${{ inputs.version_tag }}
+      AI_GATEWAY_BASE_URL: ${{ vars.AI_GATEWAY_BASE_URL }}
+      CLOUD_BASE_URL: ${{ vars.CLOUD_BASE_URL }}
+      ACCOUNT_BASE_URL: ${{ vars.ACCOUNT_BASE_URL }}
+      OFFICIAL_MOD_SOURCE_URL: ${{ vars.OFFICIAL_MOD_SOURCE_URL }}
+      OFFICIAL_MOD_SOURCE_MIRRORS: ${{ vars.OFFICIAL_MOD_SOURCE_MIRRORS }}
+      OFFICIAL_MOD_SOURCE_PUBLIC_KEY: ${{ vars.OFFICIAL_MOD_SOURCE_PUBLIC_KEY }}
+    steps:
+      - name: Prepare Windows build
+        shell: pwsh
+        run: |
+          git config --global core.longpaths true
+          "MSBuildEnableWorkloadResolver=false" >> $env:GITHUB_ENV
+
+      - name: Checkout source
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          submodules: true
+          lfs: true
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Resolve version
+        shell: bash
+        run: node scripts/resolve-release-tag.mjs "$RELEASE_TAG"
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v3
+
+      - name: Install Inno Setup
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "7.1.1"
+          $release = "is-7_1_1"
+          $asset = "innosetup-$version-x64.exe"
+          $installerPath = Join-Path $env:RUNNER_TEMP $asset
+          $installDirectory = Join-Path $env:RUNNER_TEMP "Inno Setup 7"
+          gh release download $release --repo jrsoftware/issrc --pattern $asset --dir $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download Inno Setup $version." }
+          gh release verify-asset $release $installerPath --repo jrsoftware/issrc
+          if ($LASTEXITCODE -ne 0) { throw "GitHub attestation verification failed for Inno Setup $version." }
+          $process = Start-Process $installerPath -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/ALLUSERS", "/DIR=`"$installDirectory`"" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Inno Setup $version installation failed with exit code $($process.ExitCode)." }
+          "INNO_SETUP_COMPILER=$(Join-Path $installDirectory 'ISCC.exe')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Restore
+        shell: pwsh
+        run: dotnet restore Everywhere.Windows.slnx -r win-x64
+
+      - name: Publish Everywhere.Windows
+        shell: pwsh
+        env:
+          SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+          CLIENT_ID: ${{ secrets.CLIENT_ID }}
+        run: |
+          dotnet publish src/Everywhere.Windows/Everywhere.Windows.csproj `
+            -c Release `
+            --self-contained true `
+            -p:Version="$env:VERSION_PREFIX" `
+            -p:SemanticVersion="$env:SEMANTIC_VERSION" `
+            -p:SentryDsn="$env:SENTRY_DSN" `
+            -p:ClientId="$env:CLIENT_ID" `
+            -p:AIGatewayBaseUrl="$env:AI_GATEWAY_BASE_URL" `
+            -p:CloudBaseUrl="$env:CLOUD_BASE_URL" `
+            -p:AccountBaseUrl="$env:ACCOUNT_BASE_URL" `
+            -p:OfficialModSourceUrl="$env:OFFICIAL_MOD_SOURCE_URL" `
+            -p:OfficialModSourceMirrors="$env:OFFICIAL_MOD_SOURCE_MIRRORS" `
+            -p:OfficialModSourcePublicKey="$env:OFFICIAL_MOD_SOURCE_PUBLIC_KEY" `
+            -o ./publish `
+            --no-restore
+
+      - name: Compile unsigned installer
+        shell: pwsh
+        run: |
+          & $env:INNO_SETUP_COMPILER /DSkipInstallerSigning tools/installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed with exit code $LASTEXITCODE" }
+
+      - name: Collect unsigned Windows assets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path release-assets -Force | Out-Null
+          Compress-Archive -Path ./publish/* -DestinationPath "release-assets/Everywhere-Windows-x64-$env:RELEASE_TAG.zip"
+          Move-Item -LiteralPath "Everywhere-Windows-x64-Setup-$env:RELEASE_TAG.exe" -Destination release-assets
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-win-x64
+          path: release-assets/
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
